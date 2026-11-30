@@ -21,6 +21,7 @@ import { billingService } from './services/billing';
 import AuthGate, { useAuth } from './components/AuthGate';
 import ProductPage from './components/ProductPage';
 import PlatformAdminPage from './components/PlatformAdminPage';
+import GuestEvaluatorPage from './components/GuestEvaluatorPage';
 
 /**
  * Public-route check for the buyer-facing product page.
@@ -33,6 +34,11 @@ import PlatformAdminPage from './components/PlatformAdminPage';
 export const isPublicProductRoute = (pathname: string): boolean => {
   const normalized = pathname.replace(/\/+$/, '') || '/';
   return normalized === '/product';
+};
+
+export const isGuestEvaluatorRoute = (pathname: string): boolean => {
+  const normalized = pathname.replace(/\/+$/, '') || '/';
+  return normalized === '/guest';
 };
 
 /**
@@ -49,6 +55,9 @@ export const isPlatformAdminRoute = (pathname: string): boolean => {
 };
 
 const App: React.FC = () => {
+  if (typeof window !== 'undefined' && isGuestEvaluatorRoute(window.location.pathname)) {
+    return <GuestEvaluatorPage />;
+  }
   if (typeof window !== 'undefined' && isPublicProductRoute(window.location.pathname)) {
     return <ProductPage />;
   }
