@@ -51,11 +51,12 @@ services:
         sync: false
       - key: WHATSAPP_VERIFY_TOKEN
         sync: false
-
-cronJobs:
-  - name: touchpoint-ai-evaluator-cleanup
+  - type: cron
+    name: touchpoint-ai-evaluator-cleanup
+    runtime: node
     schedule: "* * * * *"
-    command: npm run cleanup:guests
+    buildCommand: npm install
+    startCommand: npm run cleanup:guests
     envVars:
       - key: NODE_ENV
         value: production
