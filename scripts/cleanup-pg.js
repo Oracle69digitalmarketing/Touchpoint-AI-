@@ -44,6 +44,9 @@ const TRUNCATE_SQL = `
     crm_connections,
     password_reset_tokens,
     sessions,
+    guest_usage_counters,
+    guest_sessions,
+    guest_tenants,
     users,
     businesses
   RESTART IDENTITY CASCADE;

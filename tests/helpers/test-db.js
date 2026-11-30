@@ -63,6 +63,9 @@ const TABLES_TO_TRUNCATE = [
   'touchpoints',
   'agents',
   'sessions',
+  'guest_usage_counters',
+  'guest_sessions',
+  'guest_tenants',
   'users',
   'subscriptions',
   'paystack_transactions',
@@ -79,6 +82,7 @@ const MIGRATION_FILES = [
   '014-email-suppressions.sql',
   '015-email-jobs.sql',
   '016-email-schema-compatibility.sql',
+  '017-guest-mode.sql',
 ];
 
 let schemaApplied = false;
@@ -130,9 +134,17 @@ export async function setupTestDb() {
 
     await pool.query(sql);
 
-// Apply Phase 15 email infrastructure migrations (idempotent, IF NOT EXISTS)
+// Apply available migrations (idempotent where supported)
     for (const migrationFile of MIGRATION_FILES) {
       const migrationPath = path.join(MIGRATION_PATH, migrationFile);
+      if (!fs.existsSync(migrationPath)) continue;
+      if (migrationFile === '016-email-schema-compatibility.sql') {
+        const dependency = await pool.query(
+          'SELECT to_regclass($1) IS NOT NULL AS present',
+          [`${TEST_SCHEMA}.email_messages`]
+        );
+        if (!dependency.rows[0].present) continue;
+      }
       const migrationSql = fs.readFileSync(migrationPath, 'utf8');
       await pool.query(migrationSql);
     }

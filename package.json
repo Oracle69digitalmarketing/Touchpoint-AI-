@@ -17,6 +17,8 @@
     "check:env": "node scripts/check-env.js",
     "verify:secrets": "node scripts/verify-dist.js",
     "backup": "node scripts/backup.js",
+    "cleanup:guests": "node scripts/cleanup-guests.js",
+    "bootstrap:evaluator-db": "node scripts/bootstrap-evaluator-db.js",
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {

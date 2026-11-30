@@ -164,8 +164,36 @@ import {
   isPlatformOwner,
   reissueVerificationToken,
   recordEmailMessage,
+  createGuestConversation,
+  getGuestConversation,
+  getGuestSessionByTokenHash,
+  incrementGuestUsageCounter,
+  revokeGuestSession,
+  GUEST_USAGE_LIMIT_CODE,
 } from './db-pg.js';
 import { PLAN_LIMITS } from './plan-limits.js';
+import {
+  GUEST_CAPABILITIES,
+  GUEST_CLEANUP_GRACE_MS,
+  GUEST_MAX_AGENT_EXECUTIONS,
+  GUEST_MAX_MESSAGES,
+  createGuestSessionForRequest,
+  guestChatSessionLimiter,
+  guestCreateLimiter,
+  guestHttpError,
+  guestIpLimiter,
+  guestRevokeSessionLimiter,
+  guestValidateSessionLimiter,
+  hashGuestToken,
+  parseGuestToken,
+  prepareGuestRateLimitKey,
+  rejectGuestIdentityInput,
+  rejectRegisteredAuthorization,
+  requireGuest,
+  requireGuestAccess,
+  validateGuestConversationId,
+  validateGuestMessageFields,
+} from './services/guest-mode.js';
 import { CHANNELS, SUPPORTED_CHANNELS, assertChannel, sendWhatsAppMessage, _setWhatsAppHttp as setWhatsAppProviderHttp } from './channel-adapter.js';
 import { initializeOrderPayment, handleProviderWebhook } from './payment-service.js';
 import { getProvider, _setPaystackHttp as setPaymentProviderHttp } from './payment-provider.js';
@@ -428,6 +456,15 @@ if (!isTest) {
   app.use('/v1/auth/login', authLimiter);
   app.use('/v1/auth/register', authLimiter);
 }
+
+const guestLimitersEnabled = !isTest || process.env.GUEST_RATE_LIMITS_ENABLED === '1';
+if (guestLimitersEnabled) {
+  app.use('/v1/guest/sessions', guestCreateLimiter);
+  app.use('/v1/guest', guestIpLimiter);
+}
+const guestSessionLimiter = (limiter) => guestLimitersEnabled
+  ? [prepareGuestRateLimitKey, limiter]
+  : [];
 
 // The public touchpoint page is only ever rendered through /t/:trackingId
 // (which injects the resolved payload). Its raw template must not be
@@ -6360,6 +6397,90 @@ app.get('/v1/admin/reports/adoption', requireAuth, requirePlatformOwner, asyncHa
   });
 }));
 
+app.post('/v1/guest/sessions', requireGuestAccess, rejectRegisteredAuthorization, rejectGuestIdentityInput, asyncHandler(async (req, res) => {
+  const session = await createGuestSessionForRequest({ clientIp: req.ip });
+  res.status(201).json(session);
+}));
+
+app.get('/v1/guest/session', requireGuestAccess, rejectGuestIdentityInput, ...guestSessionLimiter(guestValidateSessionLimiter), requireGuest, asyncHandler(async (req, res) => {
+  res.status(200).json({
+    active: true,
+    expiresAt: new Date(req.guest.expiresAt).toISOString(),
+    idleExpiresAt: new Date(req.guest.idleExpiresAt).toISOString(),
+    capabilities: [...GUEST_CAPABILITIES],
+  });
+}));
+
+app.delete('/v1/guest/session', requireGuestAccess, rejectGuestIdentityInput, ...guestSessionLimiter(guestRevokeSessionLimiter), asyncHandler(async (req, res) => {
+  const tokenHash = hashGuestToken(parseGuestToken(req));
+  const session = await getGuestSessionByTokenHash(tokenHash);
+  if (!session) throw guestHttpError(401, 'GUEST_SESSION_INVALID', 'Invalid guest credentials');
+  if (!session.revoked_at) {
+    const revoked = await revokeGuestSession(session.id, 'user');
+    if (!revoked) throw guestHttpError(401, 'GUEST_SESSION_INVALID', 'Invalid guest credentials');
+  }
+  res.status(200).json({
+    revoked: true,
+    deletedAt: new Date(Date.now() + GUEST_CLEANUP_GRACE_MS).toISOString(),
+  });
+}));
+
+app.post('/v1/guest/agents/:agentId/messages', requireGuestAccess, rejectGuestIdentityInput, ...guestSessionLimiter(guestChatSessionLimiter), requireGuest, asyncHandler(async (req, res) => {
+  const { message, customerName, targetLanguage, conversationId } = validateGuestMessageFields(req.body);
+  const agent = await getAgentById(req.guest.businessId, req.params.agentId);
+  if (!agent) throw guestHttpError(404, 'AGENT_NOT_FOUND', 'Agent not found');
+
+  try {
+    await incrementGuestUsageCounter({
+      sessionId: req.guest.sessionId,
+      messages: 1,
+      agentExecutions: 1,
+      maxMessages: GUEST_MAX_MESSAGES,
+      maxAgentExecutions: GUEST_MAX_AGENT_EXECUTIONS,
+    });
+  } catch (error) {
+    if (error.code === GUEST_USAGE_LIMIT_CODE) {
+      throw guestHttpError(409, 'GUEST_LIMIT_REACHED', 'Guest usage limit reached');
+    }
+    throw error;
+  }
+
+  let conversation = null;
+  if (conversationId) {
+    conversation = await getGuestConversation(req.guest.tenantId, conversationId);
+    if (!conversation || conversation.agent_id !== agent.id) {
+      throw guestHttpError(404, 'CONVERSATION_NOT_FOUND', 'Conversation not found');
+    }
+  } else {
+    conversation = await createGuestConversation({
+      tenantId: req.guest.tenantId,
+      agentId: agent.id,
+      customerName,
+      targetLanguage,
+    });
+  }
+
+  const business = await getBusinessById(req.guest.businessId);
+  const response = await runConversationEngine({
+    business,
+    agent,
+    conversation,
+    message,
+    targetLanguage,
+  });
+  res.status(200).json(response);
+}));
+
+app.get('/v1/guest/conversations/:conversationId/messages', requireGuestAccess, rejectGuestIdentityInput, ...guestSessionLimiter(guestValidateSessionLimiter), requireGuest, asyncHandler(async (req, res) => {
+  const conversationId = validateGuestConversationId(req.params.conversationId);
+  const conversation = await getGuestConversation(req.guest.tenantId, conversationId);
+  if (!conversation) throw guestHttpError(404, 'CONVERSATION_NOT_FOUND', 'Conversation not found');
+  res.status(200).json({
+    conversationId,
+    messages: await listConversationMessages(conversationId),
+  });
+}));
+
 /**
  * ERROR HANDLING
  */
@@ -6390,6 +6511,12 @@ app.use((err, req, res, next) => {
   }
   if (err.type === 'entity.too.large') {
     return res.status(413).json({ error: "Payload too large" });
+  }
+  if (err.guestCode) {
+    return res.status(err.status || 400).json({
+      error: err.guestCode,
+      message: err.message || "Guest request failed",
+    });
   }
 
   const status = err.status || err.statusCode || 500;

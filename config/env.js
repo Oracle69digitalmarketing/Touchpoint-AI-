@@ -48,6 +48,9 @@ const NORMALIZED_ENV_KEYS = [
   'WHATSAPP_APP_SECRET',
   'WHATSAPP_BUSINESS_ACCOUNT_ID',
   'WHATSAPP_VERIFY_TOKEN',
+  'GUEST_MODE',
+  'EVALUATOR_MODE',
+  'EVALUATOR_ALLOWED_ORIGIN',
 ];
 
 const normalizeEnv = (env = process.env) => {
@@ -58,6 +61,61 @@ const normalizeEnv = (env = process.env) => {
   }
   return normalized;
 };
+
+export const GUEST_MODE_VALUES = Object.freeze(['off', 'internal', 'canary', 'on']);
+
+export function normalizeGuestMode(value) {
+  const mode = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!GUEST_MODE_VALUES.includes(mode)) return 'off';
+  if (mode === 'canary' || mode === 'on') return 'off';
+  return mode;
+}
+
+export const EVALUATOR_MODE_VALUES = Object.freeze(['off', 'public']);
+
+export function normalizeEvaluatorMode(value) {
+  const mode = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return EVALUATOR_MODE_VALUES.includes(mode) ? mode : 'off';
+}
+
+export function normalizeEvaluatorOrigin(value) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  const candidate = value.trim().replace(/\/+$/, '');
+  try {
+    const parsed = new URL(candidate);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return '';
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return '';
+    if (parsed.pathname !== '' && parsed.pathname !== '/') return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+export function validateEvaluatorEnvironment(rawEnv = process.env) {
+  const env = normalizeEnv(rawEnv);
+  const errors = [];
+  const rawMode = typeof env.EVALUATOR_MODE === 'string' ? env.EVALUATOR_MODE.trim().toLowerCase() : '';
+  const mode = normalizeEvaluatorMode(rawMode);
+
+  if (rawMode && !EVALUATOR_MODE_VALUES.includes(rawMode)) {
+    errors.push('EVALUATOR_MODE must be off or public');
+  }
+  if (mode === 'public') {
+    if (!env.EVALUATOR_ALLOWED_ORIGIN) {
+      errors.push('EVALUATOR_ALLOWED_ORIGIN is required when EVALUATOR_MODE=public');
+    } else if (!normalizeEvaluatorOrigin(env.EVALUATOR_ALLOWED_ORIGIN)) {
+      errors.push('EVALUATOR_ALLOWED_ORIGIN must be an absolute http(s) origin without a path, query, or credentials');
+    } else if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(normalizeEvaluatorOrigin(env.EVALUATOR_ALLOWED_ORIGIN))) {
+      errors.push('EVALUATOR_ALLOWED_ORIGIN must not be a localhost origin');
+    }
+    if (normalizeGuestMode(env.GUEST_MODE) === 'internal') {
+      errors.push('EVALUATOR_MODE=public must not be combined with GUEST_MODE=internal');
+    }
+  }
+
+  return errors;
+}
 
 /**
  * Pure validation. Returns an array of human-readable problems (empty when the
@@ -144,6 +202,7 @@ export function validateEnvironment(rawEnv = process.env) {
     }
   }
 
+  errors.push(...validateEvaluatorEnvironment(rawEnv));
   return errors;
 }
 
@@ -227,6 +286,10 @@ export function loadConfig(rawEnv = process.env) {
     whatsappAppSecret: env.WHATSAPP_APP_SECRET,
     whatsappBusinessAccountId: env.WHATSAPP_BUSINESS_ACCOUNT_ID,
     whatsappVerifyToken: env.WHATSAPP_VERIFY_TOKEN,
+    guestMode: normalizeGuestMode(env.GUEST_MODE),
+    evaluatorMode: normalizeEvaluatorMode(env.EVALUATOR_MODE),
+    evaluatorAllowedOrigin: normalizeEvaluatorOrigin(env.EVALUATOR_ALLOWED_ORIGIN),
+    evaluatorConfigValid: validateEvaluatorEnvironment(env).length === 0,
   };
 }
 

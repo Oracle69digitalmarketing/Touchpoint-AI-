@@ -2945,3 +2945,556 @@ export async function isEmailSuppressed(email) {
   );
   return res.rows[0] || null;
 }
+
+export const GUEST_TENANT_STATUSES = Object.freeze(['active', 'expired', 'revoked', 'converted', 'deleted']);
+export const GUEST_SESSION_REVOCATION_REASONS = Object.freeze(['user', 'operator', 'abuse', 'converted', 'expired']);
+export const GUEST_SESSION_LIMIT_CODE = 'GUEST_SESSION_LIMIT';
+export const GUEST_USAGE_LIMIT_CODE = 'GUEST_USAGE_LIMIT';
+export const GUEST_BUSINESS_REGISTERED_CODE = 'GUEST_BUSINESS_REGISTERED';
+export const GUEST_TENANT_CONVERTED_CODE = 'GUEST_TENANT_CONVERTED';
+export const GUEST_TENANT_NOT_FOUND_CODE = 'GUEST_TENANT_NOT_FOUND';
+
+const GUEST_CREATION_LOCK_KEY = 1198281571;
+const GUEST_DEFAULT_MAX_ACTIVE_TENANTS = 500;
+const GUEST_ABSOLUTE_TTL_MS = 12 * 60 * 60 * 1000;
+const GUEST_IDLE_TTL_MS = 30 * 60 * 1000;
+const GUEST_CLEANUP_GRACE_MS = 15 * 60 * 1000;
+
+const GUEST_SESSION_SELECT = `
+  SELECT gs.id, gs.tenant_id, gs.created_at, gs.last_seen_at,
+         gs.absolute_expires_at, gs.idle_expires_at, gs.revoked_at, gs.revoked_reason,
+         gt.business_id, gt.name AS tenant_name, gt.status AS tenant_status,
+         gt.expires_at AS tenant_expires_at
+  FROM guest_sessions gs
+  JOIN guest_tenants gt ON gt.id = gs.tenant_id
+`;
+
+function guestError(message, code, details = {}) {
+  const error = new Error(message);
+  error.code = code;
+  Object.assign(error, details);
+  return error;
+}
+
+function requireGuestString(value, field) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(`${field} is required`);
+  }
+  return value;
+}
+
+function toGuestDate(value, field) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) throw new Error(`${field} must be a valid date`);
+  return date;
+}
+
+function guestCount(value, field, { allowNull = false } = {}) {
+  if (allowNull && (value === null || value === undefined)) return null;
+  if (!Number.isInteger(value) || value < 0) throw new Error(`${field} must be a non-negative integer`);
+  return value;
+}
+
+export async function createGuestWorkspace({
+  businessId = crypto.randomUUID(),
+  tenantId = crypto.randomUUID(),
+  sessionId = crypto.randomUUID(),
+  agentId = crypto.randomUUID(),
+  name = 'Guest Workspace',
+  slug = `guest-${crypto.randomUUID().slice(0, 12)}`,
+  tokenHash,
+  absoluteExpiresAt = new Date(Date.now() + GUEST_ABSOLUTE_TTL_MS),
+  idleExpiresAt = new Date(Date.now() + GUEST_IDLE_TTL_MS),
+  expiresAt = absoluteExpiresAt,
+  clientIpHash = null,
+  agentName = 'Guest Assistant',
+  maxActiveTenants = GUEST_DEFAULT_MAX_ACTIVE_TENANTS,
+} = {}) {
+  requireGuestString(businessId, 'businessId');
+  requireGuestString(tenantId, 'tenantId');
+  requireGuestString(sessionId, 'sessionId');
+  requireGuestString(agentId, 'agentId');
+  requireGuestString(name, 'name');
+  requireGuestString(slug, 'slug');
+  requireGuestString(tokenHash, 'tokenHash');
+  const absolute = toGuestDate(absoluteExpiresAt, 'absoluteExpiresAt');
+  const idle = toGuestDate(idleExpiresAt, 'idleExpiresAt');
+  const tenantExpiry = toGuestDate(expiresAt, 'expiresAt');
+  const cap = guestCount(maxActiveTenants, 'maxActiveTenants');
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1)', [GUEST_CREATION_LOCK_KEY]);
+    const active = await client.query(`
+      SELECT COUNT(*)::int AS n
+      FROM guest_tenants gt
+      JOIN guest_sessions gs ON gs.tenant_id = gt.id
+      WHERE gt.status = 'active'
+        AND gt.expires_at > CURRENT_TIMESTAMP
+        AND gs.revoked_at IS NULL
+        AND gs.absolute_expires_at > CURRENT_TIMESTAMP
+        AND gs.idle_expires_at > CURRENT_TIMESTAMP
+    `);
+    const current = active.rows[0].n;
+    if (current >= cap) {
+      throw guestError('Guest workspace limit reached', GUEST_SESSION_LIMIT_CODE, { limit: cap, active: current });
+    }
+
+    await client.query(
+      'INSERT INTO businesses (id, name, slug) VALUES ($1, $2, $3)',
+      [businessId, name, slug]
+    );
+    await client.query(
+      'INSERT INTO subscriptions (business_id, plan, status) VALUES ($1, $2, $3)',
+      [businessId, 'Free', 'active']
+    );
+    await client.query(`
+      INSERT INTO agents (
+        id, business_id, name, status, industry, voice, description,
+        service_catalog, client_profiles, case_library, guidelines, documents
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+    `, [agentId, businessId, agentName, 'Active', 'General', 'professional', null, null, null, null, null, '[]']);
+    await client.query(`
+      INSERT INTO guest_tenants (id, business_id, name, expires_at)
+      VALUES ($1, $2, $3, $4)
+    `, [tenantId, businessId, name, tenantExpiry]);
+    await client.query(`
+      INSERT INTO guest_sessions (
+        id, tenant_id, token_hash, absolute_expires_at, idle_expires_at, client_ip_hash
+      ) VALUES ($1, $2, $3, $4, $5, $6)
+    `, [sessionId, tenantId, tokenHash, absolute, idle, clientIpHash]);
+    await client.query('INSERT INTO guest_usage_counters (session_id) VALUES ($1)', [sessionId]);
+    await client.query('COMMIT');
+    return {
+      businessId,
+      tenantId,
+      sessionId,
+      agentId,
+      tokenHash,
+      expiresAt: tenantExpiry,
+      absoluteExpiresAt: absolute,
+      idleExpiresAt: idle,
+    };
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {}
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function createGuestSession({
+  tenantId,
+  sessionId = crypto.randomUUID(),
+  tokenHash,
+  absoluteExpiresAt = new Date(Date.now() + GUEST_ABSOLUTE_TTL_MS),
+  idleExpiresAt = new Date(Date.now() + GUEST_IDLE_TTL_MS),
+  clientIpHash = null,
+} = {}) {
+  requireGuestString(tenantId, 'tenantId');
+  requireGuestString(sessionId, 'sessionId');
+  requireGuestString(tokenHash, 'tokenHash');
+  const absolute = toGuestDate(absoluteExpiresAt, 'absoluteExpiresAt');
+  const idle = toGuestDate(idleExpiresAt, 'idleExpiresAt');
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const res = await client.query(`
+      INSERT INTO guest_sessions (
+        id, tenant_id, token_hash, absolute_expires_at, idle_expires_at, client_ip_hash
+      ) VALUES ($1, $2, $3, $4, $5, $6)
+      RETURNING *
+    `, [sessionId, tenantId, tokenHash, absolute, idle, clientIpHash]);
+    await client.query('INSERT INTO guest_usage_counters (session_id) VALUES ($1)', [sessionId]);
+    await client.query('COMMIT');
+    return res.rows[0];
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {}
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function getGuestTenantById(id) {
+  if (!id) return null;
+  const res = await pool.query('SELECT * FROM guest_tenants WHERE id = $1', [id]);
+  return res.rows[0] || null;
+}
+
+export async function getGuestTenantByBusinessId(businessId) {
+  if (!businessId) return null;
+  const res = await pool.query('SELECT * FROM guest_tenants WHERE business_id = $1', [businessId]);
+  return res.rows[0] || null;
+}
+
+export async function touchGuestTenant(tenantId) {
+  const res = await pool.query(`
+    UPDATE guest_tenants SET last_activity_at = CURRENT_TIMESTAMP
+    WHERE id = $1 RETURNING *
+  `, [tenantId]);
+  return res.rows[0] || null;
+}
+
+export async function updateGuestTenantStatus(tenantId, status, { convertedBusinessId = null } = {}) {
+  if (!GUEST_TENANT_STATUSES.includes(status)) {
+    throw new Error(`Invalid guest tenant status: ${status}`);
+  }
+  const res = await pool.query(`
+    UPDATE guest_tenants
+    SET status = $2,
+        converted_to_business_id = COALESCE($3, converted_to_business_id),
+        converted_at = CASE
+          WHEN $3 IS NOT NULL AND converted_at IS NULL THEN CURRENT_TIMESTAMP
+          ELSE converted_at
+        END
+    WHERE id = $1 RETURNING *
+  `, [tenantId, status, convertedBusinessId]);
+  return res.rows[0] || null;
+}
+
+export async function markGuestTenantExpired(tenantId) {
+  return updateGuestTenantStatus(tenantId, 'expired');
+}
+
+export async function deleteGuestTenant(tenantId) {
+  const res = await pool.query('DELETE FROM guest_tenants WHERE id = $1', [tenantId]);
+  return res.rowCount > 0;
+}
+
+export async function getGuestSession(sessionId) {
+  if (!sessionId) return null;
+  const res = await pool.query('SELECT * FROM guest_sessions WHERE id = $1', [sessionId]);
+  return res.rows[0] || null;
+}
+
+export async function getGuestSessionByTokenHash(tokenHash) {
+  if (!tokenHash) return null;
+  const res = await pool.query('SELECT * FROM guest_sessions WHERE token_hash = $1', [tokenHash]);
+  return res.rows[0] || null;
+}
+
+export async function findGuestSession(sessionId) {
+  if (!sessionId) return null;
+  const res = await pool.query(`${GUEST_SESSION_SELECT}
+    WHERE gs.id = $1
+      AND gs.revoked_at IS NULL
+      AND gs.absolute_expires_at > CURRENT_TIMESTAMP
+      AND gs.idle_expires_at > CURRENT_TIMESTAMP
+      AND gt.status = 'active'
+      AND gt.expires_at > CURRENT_TIMESTAMP
+  `, [sessionId]);
+  return res.rows[0] || null;
+}
+
+export async function findGuestSessionByTokenHash(tokenHash) {
+  if (!tokenHash) return null;
+  const res = await pool.query(`${GUEST_SESSION_SELECT}
+    WHERE gs.token_hash = $1
+      AND gs.revoked_at IS NULL
+      AND gs.absolute_expires_at > CURRENT_TIMESTAMP
+      AND gs.idle_expires_at > CURRENT_TIMESTAMP
+      AND gt.status = 'active'
+      AND gt.expires_at > CURRENT_TIMESTAMP
+  `, [tokenHash]);
+  return res.rows[0] || null;
+}
+
+export async function touchGuestSession(sessionId, { idleExpiresAt = null, idleTtlSeconds = null } = {}) {
+  const requested = idleExpiresAt
+    ? toGuestDate(idleExpiresAt, 'idleExpiresAt')
+    : idleTtlSeconds !== null && idleTtlSeconds !== undefined
+      ? new Date(Date.now() + idleTtlSeconds * 1000)
+      : null;
+  const seconds = idleTtlSeconds !== null && idleTtlSeconds !== undefined
+    ? guestCount(idleTtlSeconds, 'idleTtlSeconds')
+    : null;
+  const res = await pool.query(`
+    UPDATE guest_sessions gs
+    SET last_seen_at = CURRENT_TIMESTAMP,
+        idle_expires_at = CASE
+          WHEN $2::timestamptz IS NOT NULL THEN LEAST($2::timestamptz, gs.absolute_expires_at, gt.expires_at)
+          WHEN $3::integer IS NOT NULL THEN LEAST(
+            CURRENT_TIMESTAMP + make_interval(secs => $3::integer),
+            gs.absolute_expires_at,
+            gt.expires_at
+          )
+          ELSE gs.idle_expires_at
+        END
+    FROM guest_tenants gt
+    WHERE gs.id = $1
+      AND gs.tenant_id = gt.id
+      AND gs.revoked_at IS NULL
+    RETURNING gs.*
+  `, [sessionId, requested, seconds]);
+  return res.rows[0] || null;
+}
+
+export async function touchGuestActivity({ sessionId, tenantId, idleTtlSeconds }) {
+  requireGuestString(sessionId, 'sessionId');
+  requireGuestString(tenantId, 'tenantId');
+  const seconds = guestCount(idleTtlSeconds, 'idleTtlSeconds');
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const active = await client.query(`
+      SELECT gs.id, gs.tenant_id, gs.absolute_expires_at
+      FROM guest_sessions gs
+      JOIN guest_tenants gt ON gt.id = gs.tenant_id
+      WHERE gs.id = $1
+        AND gs.tenant_id = $2
+        AND gs.revoked_at IS NULL
+        AND gs.absolute_expires_at > CURRENT_TIMESTAMP
+        AND gs.idle_expires_at > CURRENT_TIMESTAMP
+        AND gt.status = 'active'
+        AND gt.expires_at > CURRENT_TIMESTAMP
+      FOR UPDATE OF gs, gt
+    `, [sessionId, tenantId]);
+    const session = active.rows[0];
+    if (!session) {
+      await client.query('COMMIT');
+      return null;
+    }
+
+    const touched = await client.query(`
+      UPDATE guest_sessions gs
+      SET last_seen_at = CURRENT_TIMESTAMP,
+          idle_expires_at = LEAST(
+            CURRENT_TIMESTAMP + make_interval(secs => $2::integer),
+            gs.absolute_expires_at,
+            gt.expires_at
+          )
+      FROM guest_tenants gt
+      WHERE gs.id = $1
+        AND gs.tenant_id = gt.id
+      RETURNING gs.idle_expires_at
+    `, [sessionId, seconds]);
+    if (!touched.rows[0]) {
+      throw guestError('Guest session not found', 'GUEST_SESSION_INVALID');
+    }
+    await client.query('UPDATE guest_tenants SET last_activity_at = CURRENT_TIMESTAMP WHERE id = $1', [tenantId]);
+    await client.query('COMMIT');
+    return {
+      sessionId,
+      tenantId,
+      absoluteExpiresAt: new Date(session.absolute_expires_at),
+      idleExpiresAt: new Date(touched.rows[0].idle_expires_at),
+    };
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {}
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function revokeGuestSession(sessionId, reason = 'user') {
+  if (!GUEST_SESSION_REVOCATION_REASONS.includes(reason)) {
+    throw new Error(`Invalid guest session revocation reason: ${reason}`);
+  }
+  const res = await pool.query(`
+    UPDATE guest_sessions
+    SET revoked_at = CURRENT_TIMESTAMP, revoked_reason = $2
+    WHERE id = $1 AND revoked_at IS NULL
+  `, [sessionId, reason]);
+  return res.rowCount > 0;
+}
+
+export async function revokeGuestTenantSessions(tenantId, reason = 'operator') {
+  if (!GUEST_SESSION_REVOCATION_REASONS.includes(reason)) {
+    throw new Error(`Invalid guest session revocation reason: ${reason}`);
+  }
+  const res = await pool.query(`
+    UPDATE guest_sessions
+    SET revoked_at = CURRENT_TIMESTAMP, revoked_reason = $2
+    WHERE tenant_id = $1 AND revoked_at IS NULL
+  `, [tenantId, reason]);
+  return res.rowCount;
+}
+
+export async function createGuestUsageCounter(sessionId) {
+  const res = await pool.query(`
+    INSERT INTO guest_usage_counters (session_id) VALUES ($1)
+    ON CONFLICT (session_id) DO NOTHING RETURNING *
+  `, [sessionId]);
+  return res.rows[0] || getGuestUsageCounter(sessionId);
+}
+
+export async function getGuestUsageCounter(sessionId) {
+  if (!sessionId) return null;
+  const res = await pool.query('SELECT * FROM guest_usage_counters WHERE session_id = $1', [sessionId]);
+  return res.rows[0] || null;
+}
+
+export async function incrementGuestUsageCounter({
+  sessionId,
+  messages = 0,
+  agentExecutions = 0,
+  storageBytes = 0,
+  maxMessages = null,
+  maxAgentExecutions = null,
+  maxStorageBytes = null,
+} = {}) {
+  requireGuestString(sessionId, 'sessionId');
+  const messageDelta = guestCount(messages, 'messages');
+  const executionDelta = guestCount(agentExecutions, 'agentExecutions');
+  const storageDelta = guestCount(storageBytes, 'storageBytes');
+  const messageLimit = guestCount(maxMessages, 'maxMessages', { allowNull: true });
+  const executionLimit = guestCount(maxAgentExecutions, 'maxAgentExecutions', { allowNull: true });
+  const storageLimit = guestCount(maxStorageBytes, 'maxStorageBytes', { allowNull: true });
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const currentRes = await client.query(`
+      SELECT message_count, agent_execution_count, estimated_storage_bytes
+      FROM guest_usage_counters WHERE session_id = $1 FOR UPDATE
+    `, [sessionId]);
+    const current = currentRes.rows[0];
+    if (!current) {
+      throw guestError('Guest usage counter not found', 'GUEST_USAGE_COUNTER_NOT_FOUND');
+    }
+
+    const checks = [
+      ['message_count', current.message_count, messageDelta, messageLimit],
+      ['agent_execution_count', current.agent_execution_count, executionDelta, executionLimit],
+      ['estimated_storage_bytes', current.estimated_storage_bytes, storageDelta, storageLimit],
+    ];
+    for (const [name, used, delta, limit] of checks) {
+      if (limit !== null && used + delta > limit) {
+        throw guestError('Guest usage limit reached', GUEST_USAGE_LIMIT_CODE, {
+          limitName: name,
+          limit,
+          requested: used + delta,
+        });
+      }
+    }
+
+    const res = await client.query(`
+      UPDATE guest_usage_counters
+      SET message_count = message_count + $2,
+          agent_execution_count = agent_execution_count + $3,
+          estimated_storage_bytes = estimated_storage_bytes + $4,
+          last_increment_at = CURRENT_TIMESTAMP
+      WHERE session_id = $1 RETURNING *
+    `, [sessionId, messageDelta, executionDelta, storageDelta]);
+    await client.query('COMMIT');
+    return res.rows[0];
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {}
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function findGuestCleanupCandidates({
+  before = new Date(Date.now() - GUEST_CLEANUP_GRACE_MS),
+  limit = 100,
+} = {}) {
+  const cutoff = toGuestDate(before, 'before');
+  const rowLimit = guestCount(limit, 'limit');
+  const res = await pool.query(`
+    SELECT gt.id AS tenant_id, gt.business_id, gs.id AS session_id, gt.expires_at
+    FROM guest_tenants gt
+    JOIN guest_sessions gs ON gs.tenant_id = gt.id
+    WHERE gt.status <> 'converted'
+      AND NOT EXISTS (SELECT 1 FROM users u WHERE u.business_id = gt.business_id)
+      AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.business_id = gt.business_id)
+      AND (
+        gt.expires_at < $1
+        OR gs.absolute_expires_at < $1
+        OR gs.idle_expires_at < $1
+        OR gs.revoked_at < $1
+        OR (gt.status IN ('expired', 'revoked') AND gt.last_activity_at < $1)
+      )
+    ORDER BY gt.expires_at ASC
+    LIMIT $2
+  `, [cutoff, rowLimit]);
+  return res.rows;
+}
+
+export async function deleteVerifiedGuestBusiness(tenantId) {
+  requireGuestString(tenantId, 'tenantId');
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const tenantRes = await client.query(`
+      SELECT id, business_id, status FROM guest_tenants WHERE id = $1 FOR UPDATE
+    `, [tenantId]);
+    const tenant = tenantRes.rows[0];
+    if (!tenant) {
+      await client.query('COMMIT');
+      return { deleted: false, tenantId, businessId: null };
+    }
+    if (tenant.status === 'converted') {
+      throw guestError('Converted guest tenant is not eligible for deletion', GUEST_TENANT_CONVERTED_CODE);
+    }
+    if (tenant.status === 'deleted') {
+      await client.query('COMMIT');
+      return { deleted: false, tenantId, businessId: tenant.business_id };
+    }
+
+    const registered = await client.query(`
+      SELECT
+        EXISTS (SELECT 1 FROM users u WHERE u.business_id = $1) AS has_users,
+        EXISTS (SELECT 1 FROM sessions s WHERE s.business_id = $1) AS has_sessions
+    `, [tenant.business_id]);
+    if (registered.rows[0].has_users || registered.rows[0].has_sessions) {
+      throw guestError(
+        'Guest business is referenced by registered users or sessions',
+        GUEST_BUSINESS_REGISTERED_CODE,
+        { businessId: tenant.business_id }
+      );
+    }
+
+    await client.query('DELETE FROM guest_sessions WHERE tenant_id = $1', [tenantId]);
+    const deleted = await client.query(`
+      DELETE FROM businesses
+      WHERE id = $1
+        AND NOT EXISTS (SELECT 1 FROM users u WHERE u.business_id = $1)
+        AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.business_id = $1)
+    `, [tenant.business_id]);
+    await client.query('COMMIT');
+    return { deleted: deleted.rowCount > 0, tenantId, businessId: tenant.business_id };
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {}
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function getGuestAgent(tenantId, agentId) {
+  const tenant = await getGuestTenantById(tenantId);
+  if (!tenant) return null;
+  return getAgentById(tenant.business_id, agentId);
+}
+
+export async function createGuestConversation({ tenantId, ...input } = {}) {
+  const tenant = await getGuestTenantById(tenantId);
+  if (!tenant) {
+    throw guestError('Guest tenant not found', GUEST_TENANT_NOT_FOUND_CODE);
+  }
+  return createConversation({ ...input, businessId: tenant.business_id });
+}
+
+export async function getGuestConversation(tenantId, conversationId) {
+  const tenant = await getGuestTenantById(tenantId);
+  if (!tenant) return null;
+  const conversation = await getConversationById(conversationId);
+  if (!conversation || conversation.business_id !== tenant.business_id) return null;
+  return conversation;
+}
